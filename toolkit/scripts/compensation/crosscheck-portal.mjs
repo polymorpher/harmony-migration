@@ -55,6 +55,12 @@ const timed = changes.map((c) => ({ ...c, time: time(c.blockNumber) }));
 
 const starting = new Map(vaults.map((v) => [v.vault, startingDeposit.get(v.vault) ?? 0n]));
 const earnsFrom = new Map(vaults.filter((v) => v.earns_from_utc).map((v) => [v.vault, Date.parse(v.earns_from_utc) / 1000]));
+const rule = JSON.parse(readFileSync(join(arg.results, "summary.json"), "utf8")).rule.prefunding;
+if (rule !== "full" && rule !== "kept-in-program-to-end") throw new Error(`the portal has no --prefunding ${rule}`);
+const plan = rule === "full"
+  ? undefined
+  : portal.startingPlan(timed.filter((c) => c.kind === "credit" || c.kind === "debit"), starting,
+      { signed: new Set(earnsFrom.keys()), end: Math.min(asOf + 1, quarter.end) });
 const state = portal.books(changes);
 const now = vaults.map((v) => ({
   vault: v.vault,
@@ -71,7 +77,7 @@ for (const v of vaults.filter((r) => r.eligible === "True")) {
   const input = {
     changes: timed.filter((c) => c.kind === "credit" || c.kind === "debit" || c.vault === v.vault),
     starting, earnsFrom, vault: v.vault, fallbackFee: Number(entry.commission_rate),
-    initialGovernor: entry.governor, quarter, until: asOf,
+    initialGovernor: entry.governor, quarter, until: asOf, plan,
   };
   const got = portal.accrue(input);
   for (const d of depositors.filter((r) => r.vault === v.vault)) {
