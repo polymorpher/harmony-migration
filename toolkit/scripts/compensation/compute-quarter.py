@@ -25,6 +25,20 @@ Eligibility (as the claim portal applies it): every deployed vault takes part on
 governors.country agreement is signed; a signature through 2026-10-01 UTC earns from the
 program start, a later one from its own time. `--program roster` limits this to the
 design's 83 migration vaults with a starting deposit.
+
+Planned starting deposits count from the program start, for the delegator they were
+planned for, until the reserve credit that funds them. The rule in force (`--prefunding
+kept-in-program-to-end`, the default since 2026-12-09) counts each one only up to the
+lowest amount the delegator kept across every signed vault from its funding to the
+snapshot (or the quarter's end): it follows the delegator's address and any address that
+received withdrawals only from it (and has no planned deposit of its own), counts ONE
+withdrawn and deposited again into a signed vault within 7 days as kept, and what the
+delegator kept beyond its vault's own lowest balance tops up the vaults it left, in
+proportion to what each is short. planned-kept.csv lists each planned deposit and how much
+of it counts. For comparison: `full` counts every planned deposit in full (the design as
+first written); `kept-to-end` and `kept-30-days` measure the lowest balance in the one vault
+only, to the end or over the 30 days after funding; `kept-in-program-30-days` measures
+across vaults over the 30 days after funding.
 """
 from __future__ import annotations
 
@@ -44,6 +58,16 @@ sys.path.insert(0, str(HERE))
 import compensation_lib as lib  # noqa: E402
 
 MICRO = Decimal("0.000001")
+DAY = 86_400
+# mode -> (where the kept balance is measured, window after funding; 0: to the end)
+PREFUNDING = {
+    "full": None,
+    "kept-to-end": ("vault", 0),
+    "kept-30-days": ("vault", 30 * DAY),
+    "kept-in-program-to-end": ("program", 0),
+    "kept-in-program-30-days": ("program", 30 * DAY),
+}
+TRANSIT = lib.TRANSIT
 PAYOUT_STEP = Decimal("0.01")
 PAYOUT_MINIMUM = Decimal(1)
 ANCHOR_BLOCK = 26_295_327  # the 2026-10-29 deposit audit's block
@@ -128,6 +152,8 @@ def main() -> None:
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--quarter", type=int, default=1)
     p.add_argument("--program", choices=("deployed", "roster"), default="deployed")
+    p.add_argument("--prefunding", choices=tuple(PREFUNDING), default="kept-in-program-to-end",
+                   help="how a planned starting deposit counts before funding (default: kept-in-program-to-end)")
     args = p.parse_args()
     getcontext().prec = lib.PRECISION
 
@@ -202,11 +228,13 @@ def main() -> None:
             raise SystemExit(f"{v}: funding plans do not add up to the design's starting deposit")
 
     headers = {int(k): h for k, h in eth["headers"].items()}
-    changes, funded, constructor = [], set(), {}
+    changes, funded, constructor, reserve_credits = [], set(), {}, set()
     for e in eth["events"]:
         t, order, v = headers[e["block"]]["timestamp"], (e["block"], e["log_index"]), e["vault"]
         if e["event"] == "Deposit":
             changes.append(lib.Change(t, v, "credit", owner=e["delegator"], amount=int(e["assets"]), order=order + (0,)))
+            if e["caller"] == reserve:
+                reserve_credits.add(changes[-1])
             plan = funding_at.get(order)
             if plan:
                 if (v, e["delegator"], int(e["assets"])) != plan or e["caller"] != reserve:
@@ -223,17 +251,31 @@ def main() -> None:
             changes.append(lib.Change(t, v, "governor", governor=e["next"], order=order + (0,)))
     unfunded = sorted(set(funding_at) - funded)
 
+    # A withdrawal's receiver holds for its sender if the sender is its only source and it has no planned deposit.
+    senders = defaultdict(set)
+    for e in eth["events"]:
+        if e["event"] == "Withdraw" and e["delegator"] != e["caller"]:
+            senders[e["delegator"]].add(e["caller"])
+    planners = {d for owners in pending.values() for d in owners}
+    links = {r: next(iter(s)) for r, s in senders.items() if len(s) == 1 and r not in planners}
+
+    replay_changes, counted_pending, planned_rows = changes, pending, []
+    if args.prefunding != "full":
+        scope, window = PREFUNDING[args.prefunding]
+        counted_pending, replay_changes, planned_rows = lib.keep_planned(
+            changes, pending, min(as_of + 1, q.end), window, scope, set(signing), links, reserve_credits)
+
     setups = {
         v: lib.VaultSetup(
             governor=listed[v]["governor"].lower(),
             fallback_fee=Decimal(listed[v]["commission_rate"]),
             earns_from=signing[v]["earns"] if v in signing else None,
-            pending=dict(pending[v]) if v in roster else {},
+            pending=dict(counted_pending[v]) if v in roster else {},
         )
         for v in program
     }
-    accrued = lib.replay(q, setups, changes, as_of)
-    projected = lib.replay(q, setups, changes, q.end)
+    accrued = lib.replay(q, setups, replay_changes, as_of)
+    projected = lib.replay(q, setups, replay_changes, q.end)
 
     # ---- Checks ----------------------------------------------------------------------------
     checks = {}
@@ -378,6 +420,14 @@ def main() -> None:
                 one_text(s["eligible_deposits_atto"]), pct(s["governor_fraction"]), usdt(s["distributed"]), usdt(s["reserved"])]
                for s in accrued.timeline])
 
+    if planned_rows:
+        write_csv(args.out / "planned-kept.csv",
+                  ["vault", "name", "delegator", "planned_one", "funded_utc", "kept_in_vault_one", "kept_in_program_one",
+                   "counted_before_funding_one"],
+                  [[r["vault"], listed[r["vault"]]["name"], r["delegator"], one_text(r["planned"]), utc(r["funded"]),
+                    one_text(r["in_vault"]), one_text(r["in_program"]) if "in_program" in r else "", one_text(r["counted"])]
+                   for r in planned_rows])
+
     def totals(res):
         return {
             "budget_usdt": usdt(res.budget),
@@ -398,7 +448,11 @@ def main() -> None:
                   "base_block": base["block"]["number"], "base_time_utc": utc(base["block"]["timestamp"]),
                   "elapsed_fraction": str(Decimal(as_of - q.start) / q.length), "rpc_hosts": [eth["rpc_host"], base["rpc_host"]]},
         "rule": {"weight": "w = S / sqrt(S + H)", "H_one": str(lib.REFERENCE_ONE), "program": args.program,
-                 "signing_grace_end_utc": utc(lib.SIGNING_GRACE_END)},
+                 "signing_grace_end_utc": utc(lib.SIGNING_GRACE_END), "prefunding": args.prefunding,
+                 "planned_counted_before_funding_one": one_text(sum(sum(o.values()) for o in counted_pending.values())),
+                 "planned_one": one_text(sum(sum(o.values()) for o in pending.values())),
+                 **({"transit_days": TRANSIT // DAY, "linked_receivers": len(links)}
+                    if args.prefunding.startswith("kept-in-program") else {})},
         "counts": {
             "program_vaults": len(program), "deployed_vaults": len(deployed), "design_roster_vaults": len(roster),
             "eligible_vaults_now": len(eligible_rows),

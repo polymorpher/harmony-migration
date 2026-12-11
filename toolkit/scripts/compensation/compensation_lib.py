@@ -38,6 +38,8 @@ def utc_seconds(year: int, month: int, day: int, hour: int = 0) -> int:
 PROGRAM_START = utc_seconds(2026, 9, 10, 14)
 # Signatures before this instant (through 2026-10-01 UTC) earn from the program start.
 SIGNING_GRACE_END = utc_seconds(2026, 10, 2)
+# ONE withdrawn and deposited again into a signed vault within this long counts as kept.
+TRANSIT = 7 * 86_400
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,117 @@ class Change:
     fee_bps: int = 0
     governor: str = ""
     order: tuple = ()
+
+
+def lowest(seq: list[Change], start: int, stop: int, skip: dict | None = None) -> int:
+    """Lowest running credited balance after each timestamp in [start, stop); `skip` amounts are left out."""
+    balance, low, i = 0, None, 0
+    while i < len(seq) and seq[i].time < stop:
+        t = seq[i].time
+        while i < len(seq) and seq[i].time == t:
+            c = seq[i]
+            amount = c.amount - (skip or {}).get(c, 0)
+            balance += amount if c.kind == "credit" else -amount if c.kind == "debit" else 0
+            i += 1
+        if t >= start:
+            low = balance if low is None else min(low, balance)
+    return max(low or 0, 0)
+
+
+def in_transit(seq: list[Change], reserve_credits: set) -> dict:
+    """Withdrawals deposited again within TRANSIT: change -> amount to leave out of the running balance."""
+    skip = defaultdict(int)
+    credits = [c for c in seq if c.kind == "credit" and c not in reserve_credits]
+    left = {c: c.amount for c in credits}
+    for d in (c for c in seq if c.kind == "debit"):
+        need = d.amount
+        for c in credits:
+            if need == 0 or c.time > d.time + TRANSIT:
+                break
+            if left[c] and (c.time, c.order) > (d.time, d.order):
+                m = min(need, left[c])
+                left[c] -= m
+                need -= m
+                skip[c] += m
+                skip[d] += m
+    return skip
+
+
+def keep_planned(changes: list[Change], pending: dict, end: int, window: int = 0, scope: str = "program",
+                 signed: set | None = None, links: dict | None = None,
+                 reserve_credits: set | None = None) -> tuple[dict, list[Change], list[dict]]:
+    """Planned deposits capped at what each delegator kept after funding, the matching funding changes, and the details.
+
+    `pending` is vault -> delegator -> planned starting deposit, and each `fund` change marks the
+    reserve credit that funds part of one. The cap is the lowest credited balance the delegator
+    held in the vault from the funding of its last planned row until `end` (exclusive), or for
+    `window` seconds after funding when `window` is nonzero. With `scope` "program", what the
+    delegator and its `links` (receiver -> sender) kept across the `signed` vaults beyond those
+    in-vault caps tops up the vaults it left, in proportion to what each is short; ONE withdrawn
+    and credited again (other than by the reserve) within TRANSIT counts as held. A planned
+    deposit not funded yet keeps its full amount, and none counts more than planned.
+    """
+    ordered = sorted(changes, key=lambda c: (c.time, c.order))
+    moves = defaultdict(list)
+    for c in ordered:
+        if c.kind in ("credit", "debit", "fund"):
+            moves[(c.vault, c.owner)].append(c)
+    kept = defaultdict(dict)
+    detail = {}
+    for v, owners in pending.items():
+        for owner, planned in owners.items():
+            seq = moves[(v, owner)]
+            funded = [c.time for c in seq if c.kind == "fund"]
+            if not funded:
+                kept[v][owner] = planned
+                detail[(v, owner)] = {"planned": planned, "funded": None, "in_vault": planned, "counted": planned}
+                continue
+            start = max(funded)
+            stop = min(end, start + window) if window else end
+            kept[v][owner] = min(planned, lowest(seq, start, stop))
+            detail[(v, owner)] = {"planned": planned, "funded": start, "in_vault": kept[v][owner], "counted": kept[v][owner]}
+
+    if scope == "program":
+        by_holder = defaultdict(list)
+        for (v, owner) in detail:
+            by_holder[owner].append(v)
+        holders = defaultdict(set)
+        for receiver, sender in (links or {}).items():
+            holders[sender].add(receiver)
+        held = defaultdict(list)
+        for c in ordered:
+            if c.kind in ("credit", "debit") and c.vault in (signed or set()):
+                held[c.owner].append(c)
+        for owner, planned_vaults in by_holder.items():
+            funded = [detail[(v, owner)]["funded"] for v in planned_vaults if detail[(v, owner)]["funded"] is not None]
+            if not funded:
+                continue
+            start = max(funded)
+            stop = min(end, start + window) if window else end
+            seq = sorted((c for a in {owner} | holders[owner] for c in held[a]), key=lambda c: (c.time, c.order))
+            in_program = lowest(seq, start, stop, in_transit(seq, reserve_credits or set()))
+            own = [v for v in planned_vaults if v in (signed or set())]
+            short = {v: detail[(v, owner)]["planned"] - kept[v][owner] for v in own}
+            extra = in_program - sum(kept[v][owner] for v in own)
+            total_short = sum(short.values())
+            for v in own:
+                detail[(v, owner)]["in_program"] = in_program
+                if extra > 0 and total_short and short[v]:
+                    kept[v][owner] += min(short[v], extra * short[v] // total_short)
+                    detail[(v, owner)]["counted"] = kept[v][owner]
+
+    left = {(v, o): x for v, owners in kept.items() for o, x in owners.items()}
+    out = []
+    for c in ordered:
+        if c.kind == "fund":
+            part = min(c.amount, left[(c.vault, c.owner)])
+            left[(c.vault, c.owner)] -= part
+            if part:
+                out.append(Change(c.time, c.vault, "fund", owner=c.owner, amount=part, order=c.order))
+        else:
+            out.append(c)
+    rows = [{"vault": v, "delegator": o, **d} for (v, o), d in sorted(detail.items())]
+    return kept, out, rows
 
 
 @dataclass

@@ -162,5 +162,64 @@ class PlannedDeposits(unittest.TestCase):
             full({VA: setup(pending={ALICE: M})}, changes)
 
 
+class KeptPlannedDeposits(unittest.TestCase):
+    """The pre-funding rule: a planned deposit counts only up to what its delegator kept after funding."""
+
+    F = Q1.start + 41 * 86_400
+    END = Q1.end
+
+    def funded(self, amount=10 * M, vault=VA, owner=ALICE):
+        c = lib.Change(self.F, vault, "credit", owner=owner, amount=amount, order=(1, 0))
+        return c, [c, lib.Change(self.F, vault, "fund", owner=owner, amount=amount, order=(1, 1))]
+
+    def keep(self, extra, signed=(VA, VB), links=None, pending=None, window=0, scope="program", funded=True):
+        reserve, changes = self.funded()
+        if not funded:
+            changes = []
+        counted, out, rows = lib.keep_planned(changes + extra, pending or {VA: {ALICE: 10 * M}}, self.END, window, scope,
+                                              set(signed), links or {}, {reserve})
+        return counted[VA][ALICE], out, rows
+
+    def at(self, days, n=0):
+        return self.F + int(days * 86_400), (2, n)
+
+    def test_a_deposit_that_stays_counts_in_full(self):
+        self.assertEqual(self.keep([])[0], 10 * M)
+
+    def test_leaving_after_funding_removes_what_left(self):
+        t, o = self.at(1)
+        self.assertEqual(self.keep([lib.Change(t, VA, "debit", owner=ALICE, amount=10 * M, order=o)])[0], 0)
+        counted, out, _ = self.keep([lib.Change(t, VA, "debit", owner=ALICE, amount=4 * M, order=o)])
+        self.assertEqual(counted, 6 * M)
+        self.assertEqual(sum(c.amount for c in out if c.kind == "fund"), 6 * M)
+
+    def test_a_move_to_another_signed_vault_within_7_days_counts(self):
+        (t1, o1), (t2, o2) = self.at(1), self.at(2, 1)
+        move = [lib.Change(t1, VA, "debit", owner=ALICE, amount=10 * M, order=o1),
+                lib.Change(t2, VB, "credit", owner=ALICE, amount=10 * M, order=o2)]
+        self.assertEqual(self.keep(move)[0], 10 * M)
+        late = [move[0], lib.Change(self.at(9, 1)[0], VB, "credit", owner=ALICE, amount=10 * M, order=(3, 0))]
+        self.assertEqual(self.keep(late)[0], 0)
+        self.assertEqual(self.keep(move, signed=(VA,))[0], 0)
+
+    def test_a_withdrawal_to_a_linked_address_counts_when_it_comes_back(self):
+        (t1, o1), (t2, o2) = self.at(1), self.at(1.1, 1)
+        move = [lib.Change(t1, VA, "debit", owner=ALICE, amount=10 * M, order=o1),
+                lib.Change(t2, VB, "credit", owner=BOB, amount=10 * M, order=o2)]
+        self.assertEqual(self.keep(move, links={BOB: ALICE})[0], 10 * M)
+        self.assertEqual(self.keep(move)[0], 0)
+
+    def test_never_more_than_planned_and_unfunded_counts_in_full(self):
+        t, o = self.at(3)
+        self.assertEqual(self.keep([lib.Change(t, VA, "credit", owner=ALICE, amount=5 * M, order=o)])[0], 10 * M)
+        self.assertEqual(self.keep([], funded=False)[0], 10 * M)
+
+    def test_a_window_ignores_later_withdrawals(self):
+        t, o = self.at(40)
+        leave = [lib.Change(t, VA, "debit", owner=ALICE, amount=10 * M, order=o)]
+        self.assertEqual(self.keep(leave, window=30 * 86_400, scope="vault")[0], 10 * M)
+        self.assertEqual(self.keep(leave)[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
