@@ -4,6 +4,7 @@
   vault-allocation.png      projected quarter per eligible vault, governor and depositor parts
   small-vault-advantage.png share of the pool and depositors' USDT per 1M ONE against deposits
   payout-distribution.png   projected payout per address: histogram and Lorenz curve
+  payout-bands.png          addresses and USDT by payout size, with the $1 minimum
   quarter-timeline.png      eligible vaults, their deposits, and the governors' part of the pool over the quarter
   fees.png                  eligible vaults by current fee, and the USDT their governors receive
 """
@@ -121,6 +122,42 @@ def payout_distribution(payouts: list[dict], summary: dict, out: Path) -> None:
     plt.close(fig)
 
 
+BANDS = (("Under $1 (not paid)", 0, 1), ("$1–10", 1, 10), ("$10–100", 10, 100), ("$100–1,000", 100, 1_000),
+         ("$1,000–10,000", 1_000, 10_000), ("Over $10,000", 10_000, float("inf")))
+
+
+def payout_bands(payouts: list[dict], out: Path) -> None:
+    counts, totals = [], []
+    for name, lo, hi in BANDS:
+        if lo == 0:
+            sel = [float(r["projected_total_usdt"]) for r in payouts
+                   if float(r["projected_payout_usdt"]) == 0 and float(r["projected_total_usdt"]) > 0]
+        else:
+            sel = [float(r["projected_payout_usdt"]) for r in payouts if lo <= float(r["projected_payout_usdt"]) < hi]
+        counts.append(len(sel))
+        totals.append(sum(sel))
+    names = [n for n, _, _ in BANDS]
+    colors = [MUTED] + [DEP] * (len(BANDS) - 1)
+    fig, (a, b) = plt.subplots(1, 2, figsize=(11, 3.8), sharey=True)
+    a.barh(names, counts, color=colors)
+    for i, c in enumerate(counts):
+        a.text(c, i, f" {c:,}", va="center", fontsize=8)
+    a.set_xlabel("Addresses")
+    a.set_title("How many addresses get each amount")
+    a.invert_yaxis()
+    a.set_xlim(0, max(counts) * 1.18)
+    b.barh(names, totals, color=colors)
+    for i, t in enumerate(totals):
+        b.text(t, i, f" {t:,.0f}", va="center", fontsize=8)
+    b.set_xlabel("USDT")
+    b.set_title("How much each group gets in total")
+    b.set_xlim(0, max(totals) * 1.22)
+    b.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda x, _: f"{x / 1000:,.0f}k"))
+    fig.tight_layout()
+    fig.savefig(out / "payout-bands.png")
+    plt.close(fig)
+
+
 def quarter_timeline(timeline: list[dict], summary: dict, out: Path) -> None:
     t = [when(r["time_utc"]) for r in timeline]
     q = summary["quarter"]
@@ -192,6 +229,7 @@ def main() -> None:
     vault_allocation(vaults, args.out, as_of)
     small_vault_advantage(vaults, args.out)
     payout_distribution(rows(args.results / "payouts.csv"), summary, args.out)
+    payout_bands(rows(args.results / "payouts.csv"), args.out)
     quarter_timeline(rows(args.results / "timeline.csv"), summary, args.out)
     fees(vaults, summary, args.out)
 

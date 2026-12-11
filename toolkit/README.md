@@ -40,7 +40,9 @@ SnapDB. `-allow-incomplete-history` produces a marked diagnostic result.
   contracts and collect recovery evidence
 - `scripts/compensation/` — Smooth EPoS governor and depositor compensation:
   collect a vault and agreement snapshot, replay a quarter offline, chart the
-  result, and cross-check it against the claim portal's estimate module
+  result, compare runs under different rules, chart when deposits that left
+  after funding left, and cross-check it all against the claim portal's
+  estimate module
 - `scripts/routing/` — apply treasury and manually maintained destination
   routes and emit sparse wallet/share and validator-governor exceptions
 - `scripts/cutoff/` — interval, difference, receipt, RPC, and reconciliation checks
