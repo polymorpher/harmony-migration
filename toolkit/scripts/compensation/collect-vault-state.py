@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -110,12 +111,15 @@ def calls_ok(rpc: bl.Rpc, calls: list[tuple[str, list]], what: str, reverts_as: 
 
 
 def get_logs(rpc: bl.Rpc, address: list[str] | None, topics: list, start: int, end: int, span: int) -> list[dict]:
-    """eth_getLogs over [start, end] in spans, halving a span the provider refuses."""
+    """eth_getLogs over [start, end] in spans, halving a span the provider refuses or cuts off."""
     def one(lo: int, hi: int) -> list[dict]:
         query = {"topics": topics, "fromBlock": hex(lo), "toBlock": hex(hi)}
         if address is not None:
             query["address"] = address
-        result, error = rpc.call_soft("eth_getLogs", [query])
+        try:
+            result, error = rpc.call_soft("eth_getLogs", [query])
+        except (http.client.HTTPException, OSError) as e:
+            result, error = None, {"message": f"{type(e).__name__}: {e}"[:200]}
         if error is None and isinstance(result, list):
             if any(log.get("removed") for log in result):
                 raise SystemExit(f"{rpc.label}: removed log in {lo}..{hi}")
