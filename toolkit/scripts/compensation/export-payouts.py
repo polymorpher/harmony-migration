@@ -6,7 +6,8 @@ Writes to --out:
                           exact amount, its governor and delegator parts, and the vault counts
   q<N>-below-minimum.csv  the addresses whose total is under the 1 USDT minimum (not paid)
   q<N>-breakdown.csv      every governor fee and delegator amount by vault, which add up to the
-                          totals per address
+                          totals per address; `governed_by` is the governor that earned a fee
+                          paid to another address (see compute-quarter.py --governor-payees)
   totals.json             the sums that reconcile the files with the quarter's budget
   SHA256SUMS
 
@@ -121,15 +122,17 @@ def main() -> None:
     by_address = defaultdict(Decimal)
     for r in rows(args.results / "governors.csv"):
         if Decimal(r["projected_fee_usdt"]) > 0:
-            parts.append([crl.to_checksum(r["governor"]), "governor", crl.to_checksum(r["vault"]), r["name"], r["projected_fee_usdt"]])
-            by_address[r["governor"]] += Decimal(r["projected_fee_usdt"])
+            payee = r.get("paid_to") or r["governor"]
+            parts.append([crl.to_checksum(payee), "governor", crl.to_checksum(r["vault"]), r["name"], r["projected_fee_usdt"],
+                          crl.to_checksum(r["governor"])])
+            by_address[payee] += Decimal(r["projected_fee_usdt"])
     for r in rows(args.results / "depositors.csv"):
         if Decimal(r["projected_usdt"]) > 0:
             parts.append([crl.to_checksum(r["depositor"]), "delegator", crl.to_checksum(r["vault"]), names.get(r["vault"], r["name"]),
-                          r["projected_usdt"]])
+                          r["projected_usdt"], ""])
             by_address[r["depositor"]] += Decimal(r["projected_usdt"])
     parts.sort(key=lambda x: (x[0].lower(), x[1], x[2].lower()))
-    write(args.out / f"q{number}-breakdown.csv", ["address", "role", "vault", "vault_name", "usdt"], parts)
+    write(args.out / f"q{number}-breakdown.csv", ["address", "role", "vault", "vault_name", "usdt", "governed_by"], parts)
 
     exact_total = sum((Decimal(r["projected_total_usdt"]) for r in totals), Decimal(0))
     paid_total = sum((x for x, _ in paid), Decimal(0))
@@ -139,6 +142,7 @@ def main() -> None:
         "quarter": summary["quarter"],
         "snapshot": {k: summary["as_of"][k] for k in ("ethereum_block", "ethereum_block_hash", "time_utc", "base_block")},
         "rule": summary["rule"],
+        "governor_payees": summary.get("governor_payees"),
         "addresses_paid": len(paid),
         "paid_usdt": f"{paid_total:.2f}",
         "addresses_below_minimum": len(below),

@@ -19,7 +19,10 @@ the complete quarter. USDT amounts are rounded down to 6 decimals.
 
 The payout in payouts.csv is each address's projected total (governor fees plus depositor
 payments, added across vaults before rounding) rounded down to 0.01 USDT; a total under
-1 USDT is not paid. Nothing unpaid carries over to the next quarter.
+1 USDT is not paid. Nothing unpaid carries over to the next quarter. With
+--governor-payees (from governor-payees.py), a vault's fees earned by its governor at the
+quarter's end are paid to the listed payee, the vault's governor since; governors.csv shows
+who earned each fee and `paid_to`.
 
 Eligibility (as the claim portal applies it): every deployed vault takes part once its
 governors.country agreement is signed; a signature through 2026-10-01 UTC earns from the
@@ -152,6 +155,8 @@ def main() -> None:
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--quarter", type=int, default=1)
     p.add_argument("--program", choices=("deployed", "roster"), default="deployed")
+    p.add_argument("--governor-payees", type=Path,
+                   help="governor-payees.py output: pay a vault's fees earned by governor_at_quarter_end to payee instead")
     p.add_argument("--prefunding", choices=tuple(PREFUNDING), default="kept-in-program-to-end",
                    help="how a planned starting deposit counts before funding (default: kept-in-program-to-end)")
     args = p.parse_args()
@@ -159,6 +164,13 @@ def main() -> None:
 
     inputs_sha = verified(args.inputs)
     chain_sha = verified(args.chain)
+    payees, payees_meta = {}, None
+    if args.governor_payees:
+        raw = args.governor_payees.read_bytes()
+        with args.governor_payees.open(encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                payees[(r["vault"].lower(), r["governor_at_quarter_end"].lower())] = r["payee"].lower()
+        payees_meta = {"file": args.governor_payees.name, "sha256": hashlib.sha256(raw).hexdigest(), "vaults": len(payees)}
     catalog = load(args.inputs, "vault-catalog.json")
     design = load(args.inputs, "smooth-epos-inputs.json")
     eligibility = load(args.inputs, "current-eligibility.json")
@@ -276,6 +288,9 @@ def main() -> None:
     }
     accrued = lib.replay(q, setups, replay_changes, as_of)
     projected = lib.replay(q, setups, replay_changes, q.end)
+    for (v, g) in payees:
+        if v not in projected.vaults or projected.vaults[v].governor != g:
+            raise SystemExit(f"{args.governor_payees}: {g} is not the governor of {v} at the end of the quarter")
 
     # ---- Checks ----------------------------------------------------------------------------
     checks = {}
@@ -379,9 +394,11 @@ def main() -> None:
     for v in program:
         a, pr = accrued.vaults[v], projected.vaults[v]
         for g in sorted(set(a.governor_fees) | set(pr.governor_fees)):
-            gov_rows.append([v, listed[v]["name"], g, g == pr.governor, usdt(a.governor_fees.get(g, Decimal(0))), usdt(pr.governor_fees.get(g, Decimal(0)))])
+            gov_rows.append([v, listed[v]["name"], g, g == pr.governor, usdt(a.governor_fees.get(g, Decimal(0))),
+                             usdt(pr.governor_fees.get(g, Decimal(0))), payees.get((v, g), g)])
     gov_rows.sort(key=lambda r: -Decimal(r[5]))
-    write_csv(args.out / "governors.csv", ["vault", "name", "governor", "current_governor", "accrued_fee_usdt", "projected_fee_usdt"], gov_rows)
+    write_csv(args.out / "governors.csv", ["vault", "name", "governor", "current_governor", "accrued_fee_usdt", "projected_fee_usdt",
+                                           "paid_to"], gov_rows)
 
     dep_rows = []
     per_address = defaultdict(lambda: {"gov_a": Decimal(0), "gov_p": Decimal(0), "dep_a": Decimal(0), "dep_p": Decimal(0), "as_dep": set(), "as_gov": set()})
@@ -395,9 +412,10 @@ def main() -> None:
             per_address[owner]["dep_p"] += pr.paid.get(owner, Decimal(0))
             per_address[owner]["as_dep"].add(v)
         for g in set(a.governor_fees) | set(pr.governor_fees):
-            per_address[g]["gov_a"] += a.governor_fees.get(g, Decimal(0))
-            per_address[g]["gov_p"] += pr.governor_fees.get(g, Decimal(0))
-            per_address[g]["as_gov"].add(v)
+            payee = payees.get((v, g), g)
+            per_address[payee]["gov_a"] += a.governor_fees.get(g, Decimal(0))
+            per_address[payee]["gov_p"] += pr.governor_fees.get(g, Decimal(0))
+            per_address[payee]["as_gov"].add(v)
     dep_rows.sort(key=lambda r: -Decimal(r[6]))
     write_csv(args.out / "depositors.csv", ["vault", "name", "depositor", "deposit_now_one", "share_of_vault_now_pct",
                                             "accrued_usdt", "projected_usdt"], dep_rows)
@@ -493,6 +511,7 @@ def main() -> None:
         },
         "checks": checks,
         "failed_checks": failed,
+        "governor_payees": payees_meta,
         "inputs_sha256": inputs_sha,
         "chain_sha256": chain_sha,
     }
