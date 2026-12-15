@@ -20,9 +20,9 @@ the complete quarter. USDT amounts are rounded down to 6 decimals.
 The payout in payouts.csv is each address's projected total (governor fees plus depositor
 payments, added across vaults before rounding) rounded down to 0.01 USDT; a total under
 1 USDT is not paid. Nothing unpaid carries over to the next quarter. With
---governor-payees (from governor-payees.py), a vault's fees earned by its governor at the
-quarter's end are paid to the listed payee, the vault's governor since; governors.csv shows
-who earned each fee and `paid_to`.
+--governor-payees (from governor-payees.py), a vault's governor fees are paid to the listed
+payee, the vault's latest governor, whoever earned them; governors.csv shows who earned each
+fee and `paid_to`. A governor's own deposits stay delegator amounts of its address.
 
 Eligibility (as the claim portal applies it): every deployed vault takes part once its
 governors.country agreement is signed; a signature through 2026-10-01 UTC earns from the
@@ -156,7 +156,7 @@ def main() -> None:
     p.add_argument("--quarter", type=int, default=1)
     p.add_argument("--program", choices=("deployed", "roster"), default="deployed")
     p.add_argument("--governor-payees", type=Path,
-                   help="governor-payees.py output: pay a vault's fees earned by governor_at_quarter_end to payee instead")
+                   help="governor-payees.py output: pay a vault's fees earned by `governor` to `payee` instead")
     p.add_argument("--prefunding", choices=tuple(PREFUNDING), default="kept-in-program-to-end",
                    help="how a planned starting deposit counts before funding (default: kept-in-program-to-end)")
     args = p.parse_args()
@@ -169,8 +169,9 @@ def main() -> None:
         raw = args.governor_payees.read_bytes()
         with args.governor_payees.open(encoding="utf-8") as f:
             for r in csv.DictReader(f):
-                payees[(r["vault"].lower(), r["governor_at_quarter_end"].lower())] = r["payee"].lower()
-        payees_meta = {"file": args.governor_payees.name, "sha256": hashlib.sha256(raw).hexdigest(), "vaults": len(payees)}
+                payees[(r["vault"].lower(), r["governor"].lower())] = r["payee"].lower()
+        payees_meta = {"file": args.governor_payees.name, "sha256": hashlib.sha256(raw).hexdigest(), "rows": len(payees),
+                       "vaults": len({v for v, _ in payees})}
     catalog = load(args.inputs, "vault-catalog.json")
     design = load(args.inputs, "smooth-epos-inputs.json")
     eligibility = load(args.inputs, "current-eligibility.json")
@@ -289,8 +290,8 @@ def main() -> None:
     accrued = lib.replay(q, setups, replay_changes, as_of)
     projected = lib.replay(q, setups, replay_changes, q.end)
     for (v, g) in payees:
-        if v not in projected.vaults or projected.vaults[v].governor != g:
-            raise SystemExit(f"{args.governor_payees}: {g} is not the governor of {v} at the end of the quarter")
+        if v not in projected.vaults or g not in projected.vaults[v].governor_fees:
+            raise SystemExit(f"{args.governor_payees}: {g} earned no fee in {v} this quarter")
 
     # ---- Checks ----------------------------------------------------------------------------
     checks = {}

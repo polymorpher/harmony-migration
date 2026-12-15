@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""List the vaults whose governor changed after a quarter ended, so their fees go to the current governor.
+"""List the governor fees that go to a vault's latest governor rather than the governor that earned them.
 
-For each vault with governor fees in a compute-quarter.py result folder, the governor at the
-quarter's end is compared with the vault's governor() at --block (default: finalized). Where they
-differ, the vault's fees earned by the quarter-end governor are paid to the current one; fees of
-earlier governors in the quarter stay with them. Writes, for compute-quarter.py --governor-payees:
+A vault's governor fees for the quarter, whoever governed when they were earned, are paid to its
+governor() at --block (default: finalized). For each vault with fees in a compute-quarter.py
+result folder, every governor that earned a fee and is not the vault's latest governor gets a row.
+Writes, for compute-quarter.py --governor-payees:
 
-  governor-payees.csv   vault, name, governor_at_quarter_end, payee, fee_usdt, transfers
+  governor-payees.csv   vault, name, governor (who earned the fee), payee, fee_usdt, and the
+                        transfers from that governor to the payee
   governor-payees.json  the block read and its time, and the RPC host
+
+A governor's own deposits are delegator amounts and stay with its address.
 
 Reads Ethereum through the paid archive RPC (ETH_RPC_URL, or RPC_URL in airdrop/.env).
 """
@@ -44,18 +47,16 @@ def main() -> None:
     summary = json.loads((args.results / "summary.json").read_text(encoding="utf-8"))
     if not summary["status"].startswith("complete quarter"):
         raise SystemExit(f"the quarter in {args.results} has not ended")
-    end = int(datetime.strptime(summary["quarter"]["end_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
     snap = json.loads((args.chain / "snapshot.json").read_text(encoding="utf-8"))
     with (args.results / "governors.csv").open(encoding="utf-8") as f:
-        governors = list(csv.DictReader(f))
-    at_end = {r["vault"]: r for r in governors if r["current_governor"] == "True"}
+        earned = [r for r in csv.DictReader(f) if float(r["projected_fee_usdt"]) > 0]
 
     url = os.environ.get("ETH_RPC_URL") or collect.env_value(args.env, "RPC_URL")
     if not url:
         raise SystemExit(f"set ETH_RPC_URL or RPC_URL in {args.env}")
     rpc = collect.bl.Rpc(url, "ethereum", batch_size=50, workers=6)
     block = collect.resolve_block(rpc, args.block)
-    vaults = sorted(at_end)
+    vaults = sorted({r["vault"] for r in earned})
     tag = hex(block["number"])
     now = {v: "0x" + r[-40:] for v, r in zip(vaults, collect.calls_ok(
         rpc, [("eth_call", [{"to": v, "data": collect.SEL["governor"]}, tag]) for v in vaults], "governor()"))}
@@ -69,25 +70,27 @@ def main() -> None:
         rpc, [("eth_getBlockByNumber", [hex(b), False]) for b in blocks], "headers"))}
 
     rows = []
-    for v in vaults:
-        start = at_end[v]["governor"]
-        if now[v] == start:
+    for r in earned:
+        v, g = r["vault"], r["governor"]
+        if now[v] == g:
             continue
-        hops = [e for e in events if e["vault"] == v and times[e["block"]] >= end]
-        if not hops or hops[0]["previous"] != start or hops[-1]["next"] != now[v]:
-            raise SystemExit(f"{at_end[v]['name']}: governor() and the transfers since the quarter's end disagree")
-        rows.append([v, at_end[v]["name"], start, now[v], at_end[v]["projected_fee_usdt"],
+        history = [e for e in events if e["vault"] == v and int(e["previous"], 16) != 0]
+        first = next((i for i, e in enumerate(history) if e["previous"] == g), None)
+        hops = history[first:] if first is not None else []
+        if not hops or hops[-1]["next"] != now[v] or any(a["next"] != b["previous"] for a, b in zip(hops, hops[1:])):
+            raise SystemExit(f"{r['name']}: the transfers from {g} do not lead to governor() {now[v]}")
+        rows.append([v, r["name"], g, now[v], r["projected_fee_usdt"],
                      "; ".join(f"{utc(times[e['block']])} {e['previous']} -> {e['next']} ({e['transaction_hash']})" for e in hops)])
-    rows.sort(key=lambda r: -float(r[4]))
+    rows.sort(key=lambda r: (r[1], -float(r[4])))
 
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "governor-payees.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f, lineterminator="\n")
-        w.writerow(["vault", "name", "governor_at_quarter_end", "payee", "fee_usdt", "transfers"])
+        w.writerow(["vault", "name", "governor", "payee", "fee_usdt", "transfers"])
         w.writerows(rows)
     meta = {"quarter_end_utc": summary["quarter"]["end_utc"], "block": block["number"], "block_hash": block["hash"],
-            "time_utc": utc(block["timestamp"]), "rpc_host": rpc.host, "vaults": len(rows),
-            "fee_usdt": f"{sum(float(r[4]) for r in rows):.6f}"}
+            "time_utc": utc(block["timestamp"]), "rpc_host": rpc.host, "rows": len(rows),
+            "vaults": len({r[0] for r in rows}), "fee_usdt": f"{sum(float(r[4]) for r in rows):.6f}"}
     (args.out / "governor-payees.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
     print(json.dumps(meta, indent=1))
 
