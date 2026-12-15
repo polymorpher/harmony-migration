@@ -107,6 +107,19 @@ depend on the nonce the Safe web app assigns. After proposing, read them from th
 `safe-batch hash --safe-transaction <folder>/safe-transaction.json --nonce <assigned nonce>`.
 The transfers, call data and Transaction Builder calls are the same as with a nonce.
 
+**Tokens other than ONE:** amounts are read and shown with 18 decimals unless
+you pass `--decimals`.
+- For USDT (6 decimals), pass `--decimals 6`, with `--amount-unit one` for
+  amounts in whole tokens (such as `40546.86`), or `--amount-unit atto` for
+  amounts already in the token's smallest unit.
+- When the build reads the chain, it checks `--decimals` against the token. It
+  records the value in `manifest.json`, and `verify --rpc-url` checks it again.
+- `recipients.csv` then names its amount column `amount_smallest_unit` instead
+  of `amount_atto`.
+- `hash --decimals N` shows a decoded transaction's amounts in whole tokens.
+- `show`, `diff` and `crosscheck` compare against the ONE migration snapshot,
+  so they are for ONE only.
+
 Useful options: `--max-transfers N` (transfers per Safe transaction, default 300, at most 450),
 `--first-transfers N` (make the first transaction small, as a pilot, before the large ones),
 `--expect-total` and `--expect-count` (stop unless the list matches what you expect). The list
@@ -143,9 +156,9 @@ runs/safe-batch-1/tx-02-nonce-43/...
 Offline, it rebuilds every transaction and hash from `recipients.csv` alone and compares them with
 every file, including the Transaction Builder files and their checksums. With `--rpc-url` it also
 checks that the Safe reports the expected version, shows its owners, threshold and current nonce,
-that the MultiSendCallOnly address holds Safe's official code, that the token has 18 decimals and
-the Safe holds enough for the transactions still to send, and which recipients (if any) are
-contracts on this chain.
+that the MultiSendCallOnly address holds Safe's official code, that the token has the decimals the
+build recorded (18 unless built with `--decimals`) and the Safe holds enough for the transactions
+still to send, and which recipients (if any) are contracts on this chain.
 
 Independently, check that the batch total and count are what the accounting pipeline expects.
 

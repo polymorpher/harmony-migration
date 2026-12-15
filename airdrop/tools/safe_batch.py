@@ -289,6 +289,18 @@ def decode_transfer(body: bytes) -> tuple[str, int] | None:
     return common.to_checksum("0x" + body[16:36].hex()), int.from_bytes(body[36:68], "big")
 
 
+TOKEN_DECIMALS = 18  # decimals of the token being paid; set from --decimals or the manifest
+
+
+def fmt(amount: int) -> str:
+    return common.format_units(amount, TOKEN_DECIMALS)
+
+
+def amount_column() -> str:
+    """recipients.csv's amount column: `amount_atto` for 18-decimal tokens, as before."""
+    return "amount_atto" if TOKEN_DECIMALS == 18 else "amount_smallest_unit"
+
+
 def describe_calls(to: str, data: bytes, operation: int) -> tuple[list[str], list[tuple[str, str, int]]]:
     """Human summary lines plus (token, recipient, amount) for every ERC-20 transfer found."""
     lines: list[str] = []
@@ -313,7 +325,7 @@ def describe_calls(to: str, data: bytes, operation: int) -> tuple[list[str], lis
     tokens = sorted({t for t, _, _ in transfers})
     for token in tokens:
         amounts = [a for t, _, a in transfers if t == token]
-        lines.append(f"  token {token}: {len(amounts)} transfer(s), total {sum(amounts)} ({common.format_one(sum(amounts))})")
+        lines.append(f"  token {token}: {len(amounts)} transfer(s), total {sum(amounts)} ({fmt(sum(amounts))})")
     recipients = [r.lower() for _, r, _ in transfers]
     if len(set(recipients)) != len(recipients):
         lines.append("  WARNING: some recipient appears more than once")
@@ -356,14 +368,14 @@ def tx_dir(out_dir: Path, index: int, nonce: int | None) -> Path:
 def write_recipients(path: Path, rows: list[common.Row]) -> str:
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle, lineterminator="\n")
-        writer.writerow(["address", "amount_atto", "amount_tokens"])
+        writer.writerow(["address", amount_column(), "amount_tokens"])
         for row in rows:
-            writer.writerow([row.address, str(row.amount), common.format_one(row.amount).replace(",", "")])
+            writer.writerow([row.address, str(row.amount), fmt(row.amount).replace(",", "")])
     return common.sha256_file(path)
 
 
 def read_recipients(path: Path) -> list[common.Row]:
-    rows, _ = common.read_rows(path, "address", "amount_atto", "atto")
+    rows, _ = common.read_rows(path, "address", amount_column(), "atto")
     return rows
 
 
@@ -396,6 +408,8 @@ def signing_sheet(manifest: dict) -> str:
         f"- MultiSendCallOnly: `{manifest['multisend_call_only']}`",
         f"- Recipients: {manifest['recipient_count']}; total {manifest['total_amount']} "
         f"(smallest unit) = {manifest['total_amount_display']} tokens",
+        *([f"- Token decimals: {manifest['token_decimals']} (smallest unit = 10^-{manifest['token_decimals']} token)"]
+          if manifest.get("token_decimals", 18) != 18 else []),
         f"- recipients.csv SHA-256: `{manifest['recipients_sha256']}`",
         f"- Domain hash (same for every transaction of this Safe on this chain): `{manifest['domain_hash']}`",
         "",
@@ -487,7 +501,11 @@ def resolve_safe(args: argparse.Namespace) -> dict:
 
 
 def cmd_build(args: argparse.Namespace) -> None:
+    global TOKEN_DECIMALS
     try:
+        if not 0 <= args.decimals <= 36:
+            raise common.InputError("--decimals must be between 0 and 36")
+        TOKEN_DECIMALS = args.decimals
         resolved = resolve_safe(args)
         safe, token = resolved["safe"], resolved["token"]
         args.chain_id, args.safe_version, args.nonce = resolved["chain_id"], resolved["safe_version"], resolved["nonce"]
@@ -497,15 +515,21 @@ def cmd_build(args: argparse.Namespace) -> None:
         if args.first_transfers is not None and not 1 <= args.first_transfers <= args.max_transfers:
             raise common.InputError("--first-transfers must be between 1 and --max-transfers")
         rows, info = common.read_rows(args.input, args.address_column, args.amount_column, args.amount_unit,
-                                      review_portal_exports=True)
+                                      review_portal_exports=True, decimals=args.decimals)
+        uses_chain = args.rpc_url or "chain" in resolved["sources"].values()
+        rpc_url = (args.rpc_url or common.load_env(args.env).get("RPC_URL", "")) if uses_chain else ""
+        if rpc_url:
+            on_chain = common.decode_word(rpc_call(common.Rpc(rpc_url), token, "decimals()"))
+            if on_chain != args.decimals:
+                raise common.InputError(f"the token has {on_chain} decimals; pass --decimals {on_chain}")
         raw_count = len(rows)
         rows = common.consolidate(rows, args.order, args.merge_duplicates)
         for row in rows:
             if row.address.lower() in (safe.lower(), token.lower()):
                 raise common.InputError(f"{row.source}: the Safe or the token itself cannot be a recipient")
         total = sum(r.amount for r in rows)
-        if args.expect_total is not None and total != common.parse_amount(args.expect_total, "one", "--expect-total"):
-            raise common.InputError(f"list total {common.format_one(total)} differs from --expect-total {args.expect_total}")
+        if args.expect_total is not None and total != common.parse_amount(args.expect_total, "one", "--expect-total", args.decimals):
+            raise common.InputError(f"list total {fmt(total)} differs from --expect-total {args.expect_total}")
         if args.expect_count is not None and len(rows) != args.expect_count:
             raise common.InputError(f"list has {len(rows)} recipients, --expect-count says {args.expect_count}")
         if args.out_dir.exists():
@@ -549,7 +573,7 @@ def cmd_build(args: argparse.Namespace) -> None:
             "first_position": position,
             "recipients": len(chunk),
             "amount": str(amount),
-            "amount_display": common.format_one(amount),
+            "amount_display": fmt(amount),
             "recipients_sha256": chunk_sha,
             "to": tx.to,
             "operation": tx.operation,
@@ -570,6 +594,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         "safe": safe,
         "safe_version": args.safe_version,
         "token": token,
+        "token_decimals": args.decimals,
         "multisend_call_only": multisend,
         "multisend_is_official": multisend in MULTISEND_CALL_ONLY[args.safe_version],
         "sources": info["sources"],
@@ -583,7 +608,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         "parameter_sources": resolved["sources"],
         "recipient_count": len(rows),
         "total_amount": str(total),
-        "total_amount_display": common.format_one(total),
+        "total_amount_display": fmt(total),
         "recipients_sha256": recipients_sha,
         "domain_hash": dom,
         "transactions": entries,
@@ -593,7 +618,7 @@ def cmd_build(args: argparse.Namespace) -> None:
 
     print(f"input            : {len(info['sources'])} file(s), {raw_count} rows, {len(rows)} recipients")
     print(f"columns          : address={info['address_column']!r} amount={info['amount_column']!r} unit={info['amount_unit']}")
-    print(f"total            : {total} ({common.format_one(total)} tokens)")
+    print(f"total            : {total} ({fmt(total)} tokens, {args.decimals} decimals)")
     src = resolved["sources"]
     print(f"safe / version   : {safe} / {args.safe_version} ({src['safe_version']}) on chain {args.chain_id} ({src['chain_id']})")
     if args.nonce is None:
@@ -637,9 +662,11 @@ class Checks:
 
 
 def verify_offline(out_dir: Path, checks: Checks) -> tuple[dict, list[common.Row]]:
+    global TOKEN_DECIMALS
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("format") != FORMAT:
         raise common.InputError(f"{out_dir}/manifest.json: unexpected format {manifest.get('format')!r}")
+    TOKEN_DECIMALS = manifest.get("token_decimals", 18)
     chain_id, safe, token = manifest["chain_id"], manifest["safe"], manifest["token"]
     multisend = manifest["multisend_call_only"]
     rows = read_recipients(out_dir / "recipients.csv")
@@ -740,9 +767,9 @@ def verify_chain(manifest: dict, rows: list[common.Row], rpc: common.Rpc, checks
     else:
         pending = sum(int(t["amount"]) for t in manifest["transactions"] if t["nonce"] >= nonce)
         pending_note = f"transactions with nonce >= {nonce}"
-    print(f"token            : {symbol}, {decimals} decimals; Safe balance {common.format_one(balance)}")
-    print(f"still to send    : {common.format_one(pending)} ({pending_note})")
-    checks.ok(decimals == 18, f"token has {decimals} decimals; amounts in this tool assume 18")
+    print(f"token            : {symbol}, {decimals} decimals; Safe balance {fmt(balance)}")
+    print(f"still to send    : {fmt(pending)} ({pending_note})")
+    checks.ok(decimals == TOKEN_DECIMALS, f"token has {decimals} decimals; the manifest says {TOKEN_DECIMALS}")
     checks.ok(balance >= pending, "the Safe holds less than the transactions still to send")
 
     with_code, delegated = [], []
@@ -772,7 +799,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
     try:
         manifest, rows = verify_offline(args.out_dir, checks)
         print(f"run              : {args.out_dir} ({manifest['label'] or 'no label'})")
-        print(f"recipients       : {len(rows)}, total {common.format_one(sum(r.amount for r in rows))}")
+        print(f"recipients       : {len(rows)}, total {fmt(sum(r.amount for r in rows))}")
         if manifest["first_nonce"] is None:
             print(f"Safe transactions: {len(manifest['transactions'])}, built without a nonce")
         else:
@@ -809,6 +836,8 @@ def cmd_verify(args: argparse.Namespace) -> None:
 
 
 def cmd_hash(args: argparse.Namespace) -> None:
+    global TOKEN_DECIMALS
+    TOKEN_DECIMALS = args.decimals
     try:
         if args.safe_transaction:
             record = json.loads(Path(args.safe_transaction).read_text(encoding="utf-8"))
@@ -2092,7 +2121,11 @@ def main(argv: list[str] | None = None) -> None:
                    help="'input' keeps the file order (default); 'address' sorts by address")
     b.add_argument("--address-column", help="name of the address column (auto-detected by default)")
     b.add_argument("--amount-column", help="name of the amount column (auto-detected by default)")
-    b.add_argument("--amount-unit", choices=["atto", "one"], help="unit of the amount column")
+    b.add_argument("--amount-unit", choices=["atto", "one"],
+                   help="unit of the amount column: 'atto' is the token's smallest unit, 'one' whole tokens")
+    b.add_argument("--decimals", type=int, default=18,
+                   help="the token's decimals (default 18, as for ONE; 6 for USDT). Checked against the token when "
+                        "the build reads the chain, and by `verify --rpc-url`")
     b.add_argument("--merge-duplicates", action="store_true", help="add up repeated addresses instead of failing")
     b.add_argument("--expect-total", help="stop unless the list total equals this many whole tokens")
     b.add_argument("--expect-count", type=int, help="stop unless the list has exactly this many recipients")
@@ -2125,6 +2158,7 @@ def main(argv: list[str] | None = None) -> None:
     h.add_argument("--gas-token", default=ZERO_ADDRESS)
     h.add_argument("--refund-receiver", default=ZERO_ADDRESS)
     h.add_argument("--list-out", help="write the decoded ERC-20 transfers to this CSV")
+    h.add_argument("--decimals", type=int, default=18, help="the token's decimals, for the amounts shown (default 18)")
     h.set_defaults(func=cmd_hash)
 
     s = sub.add_parser("show", help="every wallet and amount of the Safe transactions waiting in the queue (CSV or JSON)")

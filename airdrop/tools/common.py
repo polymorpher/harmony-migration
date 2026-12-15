@@ -199,8 +199,9 @@ def from_one1(value: str, hrp: str = "one", checksum: bool = True) -> str:
     return to_checksum("0x" + bytes(out).hex()) if checksum else "0x" + bytes(out).hex()
 
 
-def parse_amount(value: str, unit: str, where: str) -> int:
-    """Return the amount in atto (smallest unit). `unit` is 'atto' or 'one'."""
+def parse_amount(value: str, unit: str, where: str, decimals: int = 18) -> int:
+    """Return the amount in the token's smallest unit (atto for ONE). `unit` is 'atto' (already in the
+    smallest unit) or 'one' (whole tokens, with up to `decimals` decimal places)."""
     text = value.strip().replace(",", "").replace("_", "")
     if not text:
         raise InputError(f"{where}: empty amount")
@@ -215,9 +216,9 @@ def parse_amount(value: str, unit: str, where: str) -> int:
             raise InputError(f"{where}: not a decimal number: {value!r}") from exc
         if dec.is_nan() or dec.is_infinite():
             raise InputError(f"{where}: not a finite number: {value!r}")
-        scaled = dec * ATTO_PER_ONE
+        scaled = dec * 10 ** decimals
         if scaled != scaled.to_integral_value():
-            raise InputError(f"{where}: more than 18 decimal places: {value!r}")
+            raise InputError(f"{where}: more than {decimals} decimal places: {value!r}")
         amount = int(scaled)
     else:
         raise InputError(f"unknown amount unit {unit!r} (use 'atto' or 'one')")
@@ -226,12 +227,17 @@ def parse_amount(value: str, unit: str, where: str) -> int:
     return amount
 
 
-def format_one(atto: int) -> str:
-    """Human-readable whole-unit string with up to 18 decimals, exact."""
-    whole, frac = divmod(atto, ATTO_PER_ONE)
+def format_units(amount: int, decimals: int = 18) -> str:
+    """Human-readable whole-token string of an amount in the smallest unit, exact."""
+    whole, frac = divmod(amount, 10 ** decimals)
     if frac == 0:
         return f"{whole:,}"
-    return f"{whole:,}.{str(frac).rjust(18, '0').rstrip('0')}"
+    return f"{whole:,}.{str(frac).rjust(decimals, '0').rstrip('0')}"
+
+
+def format_one(atto: int) -> str:
+    """Human-readable whole-unit string with up to 18 decimals, exact."""
+    return format_units(atto, 18)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -404,6 +410,7 @@ def read_rows(
     amount_column: str | None = None,
     amount_unit: str | None = None,
     review_portal_exports: bool = False,
+    decimals: int = 18,
 ) -> tuple[list[Row], dict]:
     """Read every CSV under `input_path`. Returns the rows in file order and a description of what was read.
 
@@ -443,7 +450,7 @@ def read_rows(
                     raise InputError(f"{where}: too few columns")
                 if review is not None:
                     review.check(record, where)
-                rows.append(Row(normalize_address(record[ai], where), parse_amount(record[mi], unit, where), where))
+                rows.append(Row(normalize_address(record[ai], where), parse_amount(record[mi], unit, where, decimals), where))
                 count += 1
         source = {"path": str(path), "sha256": sha256_file(path), "rows": count}
         if review is not None and review.columns:
